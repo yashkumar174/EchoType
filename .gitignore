@@ -1,0 +1,14 @@
+# Virtual environment
+.venv/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Private user data — never publish these
+last_take.wav
+history.json
+config.yaml
+
+# Local tooling
+.claude/

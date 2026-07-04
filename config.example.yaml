@@ -1,0 +1,25 @@
+# EchoType configuration — copy to config.yaml (or just run the app: it
+# starts with sane defaults and creates config.yaml when you change settings).
+hotkey: f9
+language: en                  # en | hi | null (auto-detect)
+model_size: large-v3-turbo    # base.en | small.en | medium.en | distil-large-v3 | large-v3-turbo
+device: cuda                  # cuda falls back to cpu automatically if no NVIDIA GPU
+compute_type: int8_float16    # int8 (cpu) | float16 | int8_float16 (gpu)
+vocab_hint: ""                # names/terms the model should know, comma-separated
+input_device: null            # null = system default mic; or an index / name substring
+debug_audio: false            # save each take to last_take.wav + log volume stats
+overlay:
+  enabled: true
+  width: 176                  # pill width in px
+  height: 44                  # pill height in px
+  position: bottom            # bottom (Wispr-Flow style) | center
+  bar_color: '#FFFFFF'        # waveform color
+  bg_color: '#0A0A0A'         # pill background
+features:
+  ai_cleanup: false           # reserved (Phase 2)
+  voice_commands: true        # reserved (Phase 4)
+  streaming: false            # Live mode: paste phrase-by-phrase while you speak
+  context_aware: false        # reserved (Phase 6)
+ollama:
+  model: qwen2.5:3b
+  endpoint: http://localhost:11434/api/generate
