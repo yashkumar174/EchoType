@@ -68,6 +68,9 @@ class Transcriber:
         # Serializes load()/reconfigure(); reentrant because load() recurses
         # into itself on CUDA fallback.
         self._reload_lock = threading.RLock()
+        # Set once the first model is ready. Takes recorded while the model
+        # is still loading block on this instead of being dropped.
+        self._loaded_event = threading.Event()
 
     # -------------------------------------------------------- live settings
 
@@ -120,16 +123,16 @@ class Transcriber:
             if device == "cuda":
                 _add_cuda_dll_dirs()
             try:
-                model = WhisperModel(model_size, device=device,
-                                     compute_type=compute_type)
+                model = self._instantiate(WhisperModel, model_size, device,
+                                          compute_type)
             except Exception as exc:  # noqa: BLE001 — many env-specific causes
                 if device == "cuda":
                     logger.warning(
                         "GPU load failed (%s); falling back to cpu/int8 — "
                         "transcription will be slower but functional", exc)
                     try:
-                        model = WhisperModel(model_size, device="cpu",
-                                             compute_type="int8")
+                        model = self._instantiate(WhisperModel, model_size,
+                                                  "cpu", "int8")
                         device, compute_type = "cpu", "int8"
                     except Exception:  # noqa: BLE001
                         logger.warning("Transcriber: cpu fallback for %r also "
@@ -145,6 +148,7 @@ class Transcriber:
             self._device = device
             self._compute_type = compute_type
             self._model = model  # atomic swap; in-flight takes keep old ref
+            self._loaded_event.set()
             logger.info("Model %r loaded on %s/%s (live swap)",
                         model_size, device, compute_type)
             return True
@@ -161,9 +165,8 @@ class Transcriber:
             if self._device == "cuda":
                 _add_cuda_dll_dirs()
             try:
-                self._model = WhisperModel(
-                    self._model_size, device=self._device, compute_type=self._compute_type
-                )
+                self._model = self._instantiate(WhisperModel, self._model_size,
+                                                self._device, self._compute_type)
             except Exception as exc:  # noqa: BLE001
                 if self._device == "cuda":
                     # GPU init can fail for many environmental reasons (driver,
@@ -183,6 +186,24 @@ class Transcriber:
             logger.info("Model %r loaded on %s/%s",
                         self._model_size, self._device, self._compute_type)
             self._warmup(self._model)
+            self._loaded_event.set()
+
+    @staticmethod
+    def _instantiate(WhisperModel: type, model_size: str, device: str,
+                     compute_type: str) -> object:
+        """Create the model, preferring the local Hugging Face cache.
+
+        ``local_files_only=True`` makes startup instant and fully offline once
+        the model has been downloaded — and shields us from upstream repo
+        renames/redirects triggering a pointless re-download. Only if the
+        model is not cached do we fall back to a normal (network) load.
+        """
+        try:
+            return WhisperModel(model_size, device=device,
+                                compute_type=compute_type, local_files_only=True)
+        except Exception:  # noqa: BLE001 — not cached yet; go to the network
+            logger.info("Model %r not in local cache; downloading...", model_size)
+            return WhisperModel(model_size, device=device, compute_type=compute_type)
 
     def _warmup(self, model: object) -> None:
         """Run one throwaway transcription so CUDA kernels are tuned up front.
@@ -220,8 +241,13 @@ class Transcriber:
         never raises, so a bad take can't crash the app.
         """
         if self._model is None:
-            logger.warning("Transcriber: transcribe() called before load()")
-            return ""
+            # Model still loading (e.g. the user dictated right after launch):
+            # hold the take and transcribe it the moment the model is ready
+            # instead of silently dropping their words.
+            logger.info("Transcriber: model still loading — holding take...")
+            if not self._loaded_event.wait(timeout=120.0) or self._model is None:
+                logger.warning("Transcriber: model never became ready; take dropped")
+                return ""
         if audio.size < int(MIN_AUDIO_SECONDS * sample_rate):
             logger.info("Transcriber: recording too short (%.2fs); skipped",
                         audio.size / sample_rate)
