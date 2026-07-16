@@ -155,14 +155,35 @@ class WaveformOverlay:
             logger.warning("Overlay: -transparentcolor unsupported; pill will be square")
         self.apply_position()
 
+    def _screen_size(self) -> tuple[int, int]:
+        """Real screen size in the same units ``geometry()`` uses.
+
+        Tk's ``winfo_screenwidth/height`` can report the DPI-*scaled* size
+        (e.g. 1536x864 on a 1920x1080 display at 125%) while window
+        positions are applied in physical pixels — which shoved the pill
+        toward mid-screen. ``GetSystemMetrics`` always answers in the
+        process's own coordinate space, so it stays consistent either way.
+        """
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+            if w > 0 and h > 0:
+                return int(w), int(h)
+        except Exception:  # noqa: BLE001 — non-Windows or API failure
+            pass
+        return self._win.winfo_screenwidth(), self._win.winfo_screenheight()
+
     def apply_position(self) -> None:
         """(Re-)place the pill from ``cfg.position`` — call after a live change."""
         win, cfg = self._win, self._cfg
-        x = (win.winfo_screenwidth() - cfg.width) // 2
+        sw, sh = self._screen_size()
+        x = (sw - cfg.width) // 2
         if cfg.position == "center":
-            y = (win.winfo_screenheight() - cfg.height) // 2
+            y = (sh - cfg.height) // 2
         else:  # "bottom" — Wispr-Flow style, just above the taskbar
-            y = win.winfo_screenheight() - cfg.height - _BOTTOM_MARGIN
+            y = sh - cfg.height - _BOTTOM_MARGIN
         win.geometry(f"{cfg.width}x{cfg.height}+{x}+{y}")
 
     def _apply_clickthrough(self) -> None:
