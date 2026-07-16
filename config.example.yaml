@@ -10,9 +10,9 @@ input_device: null            # null = system default mic; or an index / name su
 debug_audio: false            # save each take to last_take.wav + log volume stats
 overlay:
   enabled: true
-  width: 176                  # pill width in px
-  height: 44                  # pill height in px
-  position: bottom            # bottom (Wispr-Flow style) | center
+  width: 112                  # pill width in px (small, Wispr-Flow sized)
+  height: 30                  # pill height in px
+  position: bottom            # bottom (just above the taskbar) | center
   bar_color: '#FFFFFF'        # waveform color
   bg_color: '#0A0A0A'         # pill background
 features:

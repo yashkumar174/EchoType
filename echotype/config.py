@@ -31,8 +31,8 @@ class OverlayConfig:
     """Settings for the on-screen waveform overlay."""
 
     enabled: bool = True
-    width: int = 176
-    height: int = 44
+    width: int = 112
+    height: int = 30
     position: str = "bottom"
     bar_color: str = "#FFFFFF"
     bg_color: str = "#0A0A0A"
@@ -143,8 +143,8 @@ def load_config(path: str | Path = "config.yaml") -> Config:
 
     overlay = OverlayConfig(
         enabled=_coerce(overlay_raw.get("enabled"), True, "overlay.enabled"),
-        width=max(100, _coerce(overlay_raw.get("width"), 176, "overlay.width")),
-        height=max(30, _coerce(overlay_raw.get("height"), 44, "overlay.height")),
+        width=max(80, _coerce(overlay_raw.get("width"), 112, "overlay.width")),
+        height=max(22, _coerce(overlay_raw.get("height"), 30, "overlay.height")),
         position=_validated_choice(
             str(_coerce(overlay_raw.get("position"), "bottom", "overlay.position")).lower(),
             VALID_OVERLAY_POSITIONS, "bottom", "overlay.position",

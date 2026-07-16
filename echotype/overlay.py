@@ -40,15 +40,23 @@ _TRANSPARENT_KEY = "#010203"
 _POLL_MS = 16                 # ~60 fps animation / state polling
 _LEVEL_DECAY = 0.90           # global level slow-decay (attack is instant)
 _LEVEL_GAIN = 11.0            # maps typical speech RMS (~0.02-0.15) to 0..1
-_BAR_ATTACK = 0.55            # per-bar rise smoothing (snappy)
-_BAR_RELEASE = 0.22           # per-bar fall smoothing (silky)
-_BAR_COUNT = 15               # thin bars across the pill
-_MIN_FRAC = 0.14              # bars never fully collapse — a live dot at rest
-_PAD_X = 15                   # horizontal padding inside the pill
-_PAD_Y = 9                    # vertical padding inside the pill
+_BAR_ATTACK = 0.42            # per-bar rise smoothing (quick but not twitchy)
+_BAR_RELEASE = 0.18           # per-bar fall smoothing (silky)
+_BAR_COUNT = 9                # thin bars across the small pill
+_MIN_FRAC = 0.18              # bars never fully collapse — a live dot at rest
+_PAD_X = 12                   # horizontal padding inside the pill
+_PAD_Y = 6                    # vertical padding inside the pill
 _EDGE_DIM = 0.55              # how much the outermost bars fade toward the bg
-_BOTTOM_MARGIN = 90           # px above the bottom screen edge (clears taskbar)
-_BORDER = "#2A2A2A"           # hairline so a black pill reads on dark windows
+_BOTTOM_MARGIN = 58           # pill bottom sits this far above the screen edge
+                              # (~10 px above a standard 48 px Windows taskbar)
+_BORDER = "#303030"           # hairline so a black pill reads on dark windows
+
+# Recording animation: a coherent wave gliding across the bars (amplitude
+# driven by the voice level) — reads far smoother at small sizes than
+# independent per-bar jitter.
+_WAVE_SPEED = 0.26            # radians per frame the wave travels
+_WAVE_SPREAD = 0.72           # phase offset between neighboring bars
+_WAVE_FLOOR = 0.50            # crest floor so the wave never fully flattens
 
 # Pop animation: exponential ease toward the target scale each frame.
 _SCALE_IN_K = 0.34            # ~150 ms to grow in at 60 fps
@@ -243,9 +251,12 @@ class WaveformOverlay:
                 crest = max(0.0, math.sin(t * _CHASE_SPEED - i * _CHASE_SPREAD))
                 target = _CHASE_BASE + _CHASE_AMP * crest ** 3
             else:
-                idle = _MIN_FRAC * (1.0 + 0.5 * math.sin(t * 0.13 + self._phases[i]))
-                jitter = 0.7 + 0.3 * math.sin(t * 0.32 + self._phases[i] * 1.7)
-                target = idle + (1.0 - _MIN_FRAC) * self._level * self._envelope[i] * jitter
+                idle = _MIN_FRAC * (1.0 + 0.35 * math.sin(t * 0.11 + self._phases[i]))
+                # One coherent wave gliding through the bars, swelled by the
+                # voice level — liquid and smooth rather than jittery.
+                crest = _WAVE_FLOOR + (1.0 - _WAVE_FLOOR) * (
+                    0.5 + 0.5 * math.sin(t * _WAVE_SPEED - i * _WAVE_SPREAD))
+                target = idle + (1.0 - _MIN_FRAC) * self._level * self._envelope[i] * crest
             target = min(1.0, target)
             # Fast rise, slower fall — gives the bars a liquid, springy feel.
             k = _BAR_ATTACK if target > self._heights[i] else _BAR_RELEASE
