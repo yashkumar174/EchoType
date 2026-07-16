@@ -69,6 +69,12 @@ class StreamingSession:
         self._events: "queue.Queue[tuple[str, Optional[np.ndarray]]]" = queue.Queue()
         self._worker: Optional[threading.Thread] = None
         self._running = False
+        # Busy tracking for the overlay's "processing" state: end() bumps
+        # the pending-stop count (decremented once the tail is flushed), and
+        # _finalize flags while a transcription is actually running.
+        self._busy_lock = threading.Lock()
+        self._stops_pending = 0
+        self._transcribing = False
 
         # Worker-thread state (only touched by the worker).
         self._buffer: list[np.ndarray] = []
@@ -107,7 +113,16 @@ class StreamingSession:
 
     def end(self) -> None:
         """Hotkey released: flush the final phrase."""
+        with self._busy_lock:
+            self._stops_pending += 1
         self._events.put(("stop", None))
+
+    def busy(self) -> bool:
+        """True while post-release work is still in flight (tail phrase not
+        yet flushed, or a transcription currently running). Drives the
+        overlay's "processing" shimmer."""
+        with self._busy_lock:
+            return self._stops_pending > 0 or self._transcribing
 
     # -------------------------------------------------------- worker internals
 
@@ -120,7 +135,11 @@ class StreamingSession:
                 elif kind == "chunk" and chunk is not None:
                     self._process(chunk)
                 elif kind == "stop":
-                    self._finalize()  # flush the tail
+                    try:
+                        self._finalize()  # flush the tail
+                    finally:
+                        with self._busy_lock:
+                            self._stops_pending = max(0, self._stops_pending - 1)
                 elif kind == "shutdown":
                     break
             except Exception:  # noqa: BLE001 — streaming must never crash the app
@@ -185,9 +204,13 @@ class StreamingSession:
         if trim_s > 0:
             audio = audio[: max(1, audio.size - int(trim_s * SAMPLE_RATE))]
 
-        text = self._transcriber.transcribe(
-            audio, sample_rate=SAMPLE_RATE, context=self._prev_text, fast=True
-        )
+        self._transcribing = True
+        try:
+            text = self._transcriber.transcribe(
+                audio, sample_rate=SAMPLE_RATE, context=self._prev_text, fast=True
+            )
+        finally:
+            self._transcribing = False
         if text:
             self._prev_text = (self._prev_text + " " + text).strip()[-CONTEXT_CHARS:]
             try:

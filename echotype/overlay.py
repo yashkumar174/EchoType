@@ -1,13 +1,22 @@
 """Compact animated voice pill (Tkinter, stdlib only).
 
-While the push-to-talk key is held, a small, sleek black pill appears at the
-bottom of the screen with a crisp waveform: thin round-capped bars that
-swell with the live mic amplitude and fade brightest-in-the-center. It is
-borderless, always-on-top, and click-through so it never steals focus.
+A small, sleek black pill at the bottom of the screen with three moments,
+Wispr-Flow style:
+
+* **pop-in** — when the push-to-talk key goes down, the pill grows in
+  (~150 ms ease-out) instead of blinking into existence;
+* **listening** — thin round-capped bars swell with the live mic amplitude,
+  brightest in the center;
+* **processing** — after the key is released, while any transcription is
+  still in flight, the bars run a gentle traveling wave so there is no dead
+  gap between "pill vanished" and "text appeared"; then the pill shrinks
+  away.
+
+It is borderless, always-on-top, and click-through so it never steals focus.
 
 Threading: everything here runs on the Tk main thread. The overlay never
 receives calls from other threads — instead it polls two thread-safe
-callables (``is_recording`` / ``get_amplitude``) from an ``after()`` loop,
+callables (``get_state`` / ``get_amplitude``) from an ``after()`` loop,
 which is the only reliably safe cross-thread pattern in pure Tkinter.
 """
 
@@ -37,9 +46,21 @@ _BAR_COUNT = 15               # thin bars across the pill
 _MIN_FRAC = 0.14              # bars never fully collapse — a live dot at rest
 _PAD_X = 15                   # horizontal padding inside the pill
 _PAD_Y = 9                    # vertical padding inside the pill
-_EDGE_DIM = 0.55             # how much the outermost bars fade toward the bg
+_EDGE_DIM = 0.55              # how much the outermost bars fade toward the bg
 _BOTTOM_MARGIN = 90           # px above the bottom screen edge (clears taskbar)
-_BORDER = "#2A2A2A"          # hairline so a black pill reads on dark windows
+_BORDER = "#2A2A2A"           # hairline so a black pill reads on dark windows
+
+# Pop animation: exponential ease toward the target scale each frame.
+_SCALE_IN_K = 0.34            # ~150 ms to grow in at 60 fps
+_SCALE_OUT_K = 0.30           # slightly softer shrink-out
+_SCALE_START = 0.35           # pop-in starts from this fraction of full size
+_SCALE_HIDE_BELOW = 0.05      # withdraw the window once shrunk past this
+
+# Processing shimmer: a smooth wave chasing across the bars.
+_CHASE_SPEED = 0.22           # radians per frame
+_CHASE_SPREAD = 0.55          # phase offset between neighboring bars
+_CHASE_BASE = 0.14            # resting bar height during processing
+_CHASE_AMP = 0.34             # crest height of the traveling wave
 
 # Windows extended-style flags for click-through (applied via ctypes).
 _GWL_EXSTYLE = -20
@@ -59,7 +80,7 @@ def _blend(hex_a: str, hex_b: str, t: float) -> str:
 
 
 class WaveformOverlay:
-    """Owns a borderless Toplevel and animates the voice pill while recording.
+    """Owns a borderless Toplevel and animates the voice pill.
 
     The overlay is a ``tk.Toplevel`` child of the app's root window, so the
     main window can be shown/hidden independently while the pill keeps
@@ -71,20 +92,23 @@ class WaveformOverlay:
             used only as the Toplevel's parent.
         cfg: Overlay section of the app config. The overlay reads
             ``cfg.enabled`` live, so toggling it in Settings applies at once.
-        is_recording: Thread-safe callable; True while the hotkey is held.
+        get_state: Thread-safe callable returning ``"recording"`` while the
+            hotkey is held, ``"processing"`` while any transcription is
+            still in flight, and ``"idle"`` otherwise.
         get_amplitude: Thread-safe callable; latest mic chunk RMS (0..~0.5).
     """
 
     def __init__(self, root: tk.Misc, cfg: OverlayConfig,
-                 is_recording: Callable[[], bool],
+                 get_state: Callable[[], str],
                  get_amplitude: Callable[[], float]) -> None:
         self._win = tk.Toplevel(root)
         self._cfg = cfg
-        self._is_recording = is_recording
+        self._get_state = get_state
         self._get_amplitude = get_amplitude
         self._visible = False
         self._clickthrough_applied = False
         self._level = 0.0
+        self._scale = 0.0
         self._tick = 0
 
         n = _BAR_COUNT
@@ -102,7 +126,10 @@ class WaveformOverlay:
             bg=_TRANSPARENT_KEY, highlightthickness=0, bd=0,
         )
         self._canvas.pack()
-        self._draw_pill()
+        self._pill_id = self._canvas.create_polygon(
+            self._pill_points(1.0), smooth=True, fill=cfg.bg_color,
+            outline=_BORDER, width=1,
+        )
         self._bar_ids = self._create_bars()
         self._win.withdraw()
 
@@ -154,24 +181,23 @@ class WaveformOverlay:
 
     # ------------------------------------------------------------- drawing
 
-    def _draw_pill(self) -> None:
-        """Draw the rounded pill background (radius = half the height)."""
+    def _pill_points(self, scale: float) -> list[float]:
+        """Rounded-pill polygon points, scaled around the canvas center."""
         w, h = self._cfg.width, self._cfg.height
-        r = (h - 2) // 2
-        x1, y1, x2, y2 = 1, 1, w - 1, h - 1
-        points = [
+        cx, cy = w / 2, h / 2
+        hw = (w - 2) / 2 * scale
+        hh = (h - 2) / 2 * scale
+        r = hh  # pill: corner radius is half the (scaled) height
+        x1, y1, x2, y2 = cx - hw, cy - hh, cx + hw, cy + hh
+        return [
             x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
             x2, y2 - r, x2, y2, x2 - r, y2,
             x1 + r, y2, x1, y2, x1, y2 - r,
             x1, y1 + r, x1, y1,
         ]
-        self._canvas.create_polygon(
-            points, smooth=True, fill=self._cfg.bg_color,
-            outline=_BORDER, width=1,
-        )
 
     def _create_bars(self) -> list[int]:
-        """Create one round-capped line per bar; heights set in _redraw.
+        """Create one round-capped line per bar; geometry is set in _redraw.
 
         Outer bars are drawn in a dimmer shade (blended toward the pill bg)
         so the waveform glows brightest in the center — the premium look.
@@ -193,26 +219,39 @@ class WaveformOverlay:
             ))
         return ids
 
-    def _redraw(self) -> None:
-        """Update each bar height with per-bar spring smoothing + idle motion."""
+    def _redraw(self, state: str) -> None:
+        """Advance one animation frame for the given state.
+
+        Everything is drawn scaled by ``self._scale`` around the pill center,
+        which is what makes the pop-in/shrink-out read as one solid object.
+        """
         cfg = self._cfg
         self._tick += 1
         t = self._tick
+        s = self._scale
         max_half = (cfg.height - 2 * _PAD_Y) / 2
         inner_w = cfg.width - 2 * _PAD_X
         step = inner_w / _BAR_COUNT
+        cx = cfg.width / 2
         cy = cfg.height / 2
 
+        self._canvas.coords(self._pill_id, *self._pill_points(s))
+
         for i, item in enumerate(self._bar_ids):
-            idle = _MIN_FRAC * (1.0 + 0.5 * math.sin(t * 0.13 + self._phases[i]))
-            jitter = 0.7 + 0.3 * math.sin(t * 0.32 + self._phases[i] * 1.7)
-            target = idle + (1.0 - _MIN_FRAC) * self._level * self._envelope[i] * jitter
+            if state == "processing":
+                # Traveling wave chasing left-to-right: "I'm working on it".
+                crest = max(0.0, math.sin(t * _CHASE_SPEED - i * _CHASE_SPREAD))
+                target = _CHASE_BASE + _CHASE_AMP * crest ** 3
+            else:
+                idle = _MIN_FRAC * (1.0 + 0.5 * math.sin(t * 0.13 + self._phases[i]))
+                jitter = 0.7 + 0.3 * math.sin(t * 0.32 + self._phases[i] * 1.7)
+                target = idle + (1.0 - _MIN_FRAC) * self._level * self._envelope[i] * jitter
             target = min(1.0, target)
             # Fast rise, slower fall — gives the bars a liquid, springy feel.
             k = _BAR_ATTACK if target > self._heights[i] else _BAR_RELEASE
             self._heights[i] += (target - self._heights[i]) * k
-            half = max_half * self._heights[i]
-            x = _PAD_X + step * (i + 0.5)
+            half = max_half * self._heights[i] * s
+            x = cx + (_PAD_X + step * (i + 0.5) - cx) * s
             self._canvas.coords(item, x, cy - half, x, cy + half)
 
     # ---------------------------------------------------------------- loop
@@ -226,26 +265,38 @@ class WaveformOverlay:
         self._win.after(_POLL_MS, self._poll)
 
     def _poll(self) -> None:
-        """Every ~16 ms: sync visibility with recording state; animate bars."""
+        """Every ~16 ms: drive the show/animate/shrink state machine."""
         try:
-            recording = self._cfg.enabled and self._is_recording()
-            if recording and not self._visible:
+            state = self._get_state() if self._cfg.enabled else "idle"
+            present = state in ("recording", "processing")
+
+            if present and not self._visible:
                 self._level = 0.0
+                self._scale = _SCALE_START
                 self._heights = [_MIN_FRAC for _ in self._heights]
                 self._win.deiconify()
                 self._win.lift()
                 self._win.attributes("-topmost", True)
                 self._apply_clickthrough()
                 self._visible = True
-            elif not recording and self._visible:
-                self._win.withdraw()
-                self._visible = False
 
             if self._visible:
-                target = min(1.0, self._get_amplitude() * _LEVEL_GAIN)
-                # Fast attack, slow decay — feels responsive without flicker.
-                self._level = max(target, self._level * _LEVEL_DECAY)
-                self._redraw()
+                # Ease the scale toward full size (pop-in) or zero (shrink-out).
+                target_scale = 1.0 if present else 0.0
+                k = _SCALE_IN_K if present else _SCALE_OUT_K
+                self._scale += (target_scale - self._scale) * k
+
+                if not present and self._scale <= _SCALE_HIDE_BELOW:
+                    self._win.withdraw()
+                    self._visible = False
+                else:
+                    if state == "recording":
+                        target = min(1.0, self._get_amplitude() * _LEVEL_GAIN)
+                        # Fast attack, slow decay — responsive without flicker.
+                        self._level = max(target, self._level * _LEVEL_DECAY)
+                    else:
+                        self._level *= 0.8  # let the voice level drain away
+                    self._redraw(state)
         except tk.TclError:
             return  # window is being torn down; stop polling
         except Exception:  # noqa: BLE001 — animation must never kill the app

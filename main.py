@@ -63,20 +63,48 @@ def _save_debug_wav(audio: np.ndarray) -> None:
         logger.warning("Debug: could not save last_take.wav", exc_info=True)
 
 
+class _InflightCounter:
+    """Thread-safe count of classic-mode takes currently being transcribed.
+
+    The overlay polls this to keep its "processing" shimmer up until the
+    text has actually been pasted.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._n = 0
+
+    def __enter__(self) -> "_InflightCounter":
+        with self._lock:
+            self._n += 1
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with self._lock:
+            self._n -= 1
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._n > 0
+
+
 def _transcribe_and_paste(audio: np.ndarray, transcriber: Transcriber,
                           injector: TextInjector, history: HistoryStore,
+                          inflight: _InflightCounter,
                           debug_audio: bool = False) -> None:
     """Worker-thread body: audio -> text -> paste -> record in history."""
     try:
-        if debug_audio:
-            _save_debug_wav(audio)
-        text = transcriber.transcribe(audio, sample_rate=SAMPLE_RATE)
-        if text:
-            print(f"  > {text}")
-            injector.inject(text)
-            history.append(text)
-        else:
-            print("  > (nothing transcribed)")
+        with inflight:
+            if debug_audio:
+                _save_debug_wav(audio)
+            text = transcriber.transcribe(audio, sample_rate=SAMPLE_RATE)
+            if text:
+                print(f"  > {text}")
+                injector.inject(text)
+                history.append(text)
+            else:
+                print("  > (nothing transcribed)")
     except Exception:  # noqa: BLE001 — a bad take must never crash the app
         logger.exception("Transcription worker failed")
 
@@ -108,12 +136,14 @@ def main() -> int:
         vocab_hint=config.vocab_hint,
     )
     injector = TextInjector()
+    inflight = _InflightCounter()
 
     def on_audio(audio: np.ndarray) -> None:
         """Hotkey-release callback: offload transcription to a daemon thread."""
         worker = threading.Thread(
             target=_transcribe_and_paste,
-            args=(audio, transcriber, injector, history, config.debug_audio),
+            args=(audio, transcriber, injector, history, inflight,
+                  config.debug_audio),
             daemon=True, name="echotype-transcribe",
         )
         worker.start()
@@ -147,11 +177,19 @@ def main() -> int:
         # No mic is not fatal anymore: Settings can pick another device live.
         print(f"WARNING: {exc}", file=sys.stderr)
 
+    def overlay_state() -> str:
+        """Unified pill state: recording wins; then any in-flight work."""
+        if recorder.is_recording:
+            return "recording"
+        if inflight.busy or streaming.busy():
+            return "processing"
+        return "idle"
+
     # Overlay is a Toplevel child of the root: it keeps working while the
     # main window is hidden to the tray.
     overlay = WaveformOverlay(
         root, config.overlay,
-        is_recording=lambda: recorder.is_recording,
+        get_state=overlay_state,
         get_amplitude=lambda: recorder.amplitude,
     )
     overlay.start()
